@@ -83,4 +83,4 @@ jobs:
             printf '%s\n' 'No Compose files found; skipping DCLint.'
             exit 0
           fi
-          dclint --disable-rule "no-unbound-port-interfaces" --disable-rule "require-quotes-in-ports" --disable-rule "require-project-name-field" "${compose_files[@]}"
+          dclint "${compose_files[@]}" --disable-rule no-unbound-port-interfaces require-quotes-in-ports require-project-name-field

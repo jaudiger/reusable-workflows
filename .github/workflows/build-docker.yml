@@ -3,10 +3,18 @@ name: Continuous Integration - Build (Docker)
 on:
   workflow_call:
     inputs:
-      paths:
-        description: "Newline-separated directories to search recursively for Docker and Compose files."
+      dockerfiles:
+        description: "Newline-separated Dockerfile paths, built in listed order."
         type: string
-        default: "."
+        default: ""
+      dockerfile-images:
+        description: "Optional newline-separated image tags aligned with dockerfiles."
+        type: string
+        default: ""
+      compose-files:
+        description: "Newline-separated Compose file paths, built in listed order."
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -21,26 +29,41 @@ jobs:
       - name: Build Dockerfiles
         shell: bash
         env:
-          SEARCH_PATHS: ${{ inputs.paths }}
+          SEARCH_PATHS: ${{ inputs.dockerfiles }}
+          DOCKERFILE_IMAGES: ${{ inputs.dockerfile-images }}
         run: |
           set -euo pipefail
-          mapfile -t paths < <(printf '%s\n' "$SEARCH_PATHS" | sed '/^[[:space:]]*$/d')
-          for path in "${paths[@]}"; do
-            if [[ ! -d "$path" ]]; then
-              printf 'Search directory does not exist: %s\n' "$path" >&2
+          mapfile -t dockerfiles < <(printf '%s\n' "$SEARCH_PATHS" | sed '/^[[:space:]]*$/d')
+          mapfile -t images < <(printf '%s\n' "$DOCKERFILE_IMAGES" | sed '/^[[:space:]]*$/d')
+          if ((${#dockerfiles[@]} == 0)); then
+            printf '%s\n' 'No Dockerfiles found; skipping Dockerfile builds.'
+            if ((${#images[@]} > 0)); then
+              printf '%s\n' 'dockerfile-images were provided without Dockerfiles.' >&2
               exit 1
+            fi
+            exit 0
+          fi
+          if ((${#images[@]} > 0 && ${#images[@]} != ${#dockerfiles[@]})); then
+            printf '%s\n' 'dockerfile-images must contain one tag per Dockerfile.' >&2
+            exit 1
+          fi
+
+          for index in "${!dockerfiles[@]}"; do
+            dockerfile="${dockerfiles[$index]}"
+            if [[ ! -f "$dockerfile" ]]; then
+              printf 'Dockerfile does not exist: %s\n' "$dockerfile" >&2
+              exit 1
+            fi
+            context="$(dirname "$dockerfile")"
+            if ((${#images[@]} > 0)); then
+              docker build -f "$dockerfile" -t "${images[$index]}" "$context"
+            else
+              docker build -f "$dockerfile" "$context"
             fi
           done
 
-          mapfile -d '' dockerfiles < <(find "${paths[@]}" -type f -name 'Dockerfile*' -print0 | sort -zu)
-          index=0
-          for dockerfile in "${dockerfiles[@]}"; do
-            context="$(dirname "$dockerfile")"
-            docker build -f "$dockerfile" -t "local/docker-build-check:$index" "$context"
-            index=$((index + 1))
-          done
-
   docker-compose-build:
+    needs: docker-build
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -49,28 +72,25 @@ jobs:
       - name: Build Docker Compose services
         shell: bash
         env:
-          SEARCH_PATHS: ${{ inputs.paths }}
+          SEARCH_PATHS: ${{ inputs.compose-files }}
         run: |
           set -euo pipefail
-          mapfile -t paths < <(printf '%s\n' "$SEARCH_PATHS" | sed '/^[[:space:]]*$/d')
-          for path in "${paths[@]}"; do
-            if [[ ! -d "$path" ]]; then
-              printf 'Search directory does not exist: %s\n' "$path" >&2
+          mapfile -t compose_files < <(printf '%s\n' "$SEARCH_PATHS" | sed '/^[[:space:]]*$/d')
+          if ((${#compose_files[@]} == 0)); then
+            printf '%s\n' 'No Compose files found; skipping Compose builds.'
+            exit 0
+          fi
+
+          for compose_file in "${compose_files[@]}"; do
+            if [[ ! -f "$compose_file" ]]; then
+              printf 'Compose file does not exist: %s\n' "$compose_file" >&2
               exit 1
             fi
+            project_dir="$(dirname "$compose_file")"
+            compose_config="$(docker compose --project-directory "$project_dir" -f "$compose_file" config --format json)"
+            if python3 -c 'import json, sys; config = json.load(sys.stdin); sys.exit(0 if any(service.get("build") for service in config.get("services", {}).values()) else 1)' <<< "$compose_config"; then
+              docker compose --project-directory "$project_dir" -f "$compose_file" build
+            else
+              printf 'No Compose build services in %s; skipping.\n' "$compose_file"
+            fi
           done
-
-          mapfile -d '' compose_files < <(find "${paths[@]}" -type f \( -name 'compose.yaml' -o -name 'compose.yml' -o -name 'docker-compose.yaml' -o -name 'docker-compose.yml' \) -print0 | sort -zu)
-          compose_dirs=()
-          for compose_file in "${compose_files[@]}"; do
-            compose_dirs+=("$(dirname "$compose_file")")
-          done
-          if ((${#compose_dirs[@]} > 0)); then
-            mapfile -t compose_dirs < <(printf '%s\n' "${compose_dirs[@]}" | sort -u)
-            for compose_dir in "${compose_dirs[@]}"; do
-              compose_config="$(cd "$compose_dir" && docker compose config --format json)"
-              if python3 -c 'import json, sys; config = json.load(sys.stdin); sys.exit(0 if any(service.get("build") for service in config.get("services", {}).values()) else 1)' <<< "$compose_config"; then
-                (cd "$compose_dir" && docker compose build)
-              fi
-            done
-          fi

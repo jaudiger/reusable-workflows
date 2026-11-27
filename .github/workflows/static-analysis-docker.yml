@@ -3,10 +3,14 @@ name: Continuous Integration - Static Analysis (Docker)
 on:
   workflow_call:
     inputs:
-      paths:
-        description: "Newline-separated directories to search recursively for Docker and Compose files."
+      dockerfiles:
+        description: "Newline-separated Dockerfile paths."
         type: string
-        default: "."
+        default: ""
+      compose-files:
+        description: "Newline-separated Compose file paths."
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -21,19 +25,19 @@ jobs:
       - name: Check Dockerfiles
         shell: bash
         env:
-          SEARCH_PATHS: ${{ inputs.paths }}
+          SEARCH_PATHS: ${{ inputs.dockerfiles }}
         run: |
           set -euo pipefail
-          mapfile -t paths < <(printf '%s\n' "$SEARCH_PATHS" | sed '/^[[:space:]]*$/d')
-          for path in "${paths[@]}"; do
-            if [[ ! -d "$path" ]]; then
-              printf 'Search directory does not exist: %s\n' "$path" >&2
+          mapfile -t dockerfiles < <(printf '%s\n' "$SEARCH_PATHS" | sed '/^[[:space:]]*$/d')
+          if ((${#dockerfiles[@]} == 0)); then
+            printf '%s\n' 'No Dockerfiles found; skipping Dockerfile checks.'
+            exit 0
+          fi
+          for dockerfile in "${dockerfiles[@]}"; do
+            if [[ ! -f "$dockerfile" ]]; then
+              printf 'Dockerfile does not exist: %s\n' "$dockerfile" >&2
               exit 1
             fi
-          done
-
-          mapfile -d '' dockerfiles < <(find "${paths[@]}" -type f -name 'Dockerfile*' -print0 | sort -zu)
-          for dockerfile in "${dockerfiles[@]}"; do
             docker build --check -f "$dockerfile" "$(dirname "$dockerfile")"
           done
 
@@ -52,28 +56,31 @@ jobs:
       - name: Check Docker Compose files
         shell: bash
         env:
-          SEARCH_PATHS: ${{ inputs.paths }}
+          SEARCH_PATHS: ${{ inputs.compose-files }}
         run: |
           set -euo pipefail
-          mapfile -t paths < <(printf '%s\n' "$SEARCH_PATHS" | sed '/^[[:space:]]*$/d')
-          for path in "${paths[@]}"; do
-            if [[ ! -d "$path" ]]; then
-              printf 'Search directory does not exist: %s\n' "$path" >&2
+          mapfile -t compose_files < <(printf '%s\n' "$SEARCH_PATHS" | sed '/^[[:space:]]*$/d')
+          if ((${#compose_files[@]} == 0)); then
+            printf '%s\n' 'No Compose files found; skipping Compose checks.'
+            exit 0
+          fi
+          for compose_file in "${compose_files[@]}"; do
+            if [[ ! -f "$compose_file" ]]; then
+              printf 'Compose file does not exist: %s\n' "$compose_file" >&2
               exit 1
             fi
+            docker compose --project-directory "$(dirname "$compose_file")" -f "$compose_file" config -q
           done
-
-          mapfile -d '' compose_files < <(find "${paths[@]}" -type f \( -name 'compose.yaml' -o -name 'compose.yml' -o -name 'docker-compose.yaml' -o -name 'docker-compose.yml' \) -print0 | sort -zu)
-          compose_dirs=()
-          for compose_file in "${compose_files[@]}"; do
-            compose_dirs+=("$(dirname "$compose_file")")
-          done
-          if ((${#compose_dirs[@]} > 0)); then
-            mapfile -t compose_dirs < <(printf '%s\n' "${compose_dirs[@]}" | sort -u)
-            for compose_dir in "${compose_dirs[@]}"; do
-              (cd "$compose_dir" && docker compose config -q)
-            done
-          fi
 
       - name: Check Docker Compose linting
-        run: dclint --disable-rule "no-unbound-port-interfaces" --disable-rule "require-quotes-in-ports" --disable-rule "require-project-name-field" --recursive .
+        shell: bash
+        env:
+          SEARCH_PATHS: ${{ inputs.compose-files }}
+        run: |
+          set -euo pipefail
+          mapfile -t compose_files < <(printf '%s\n' "$SEARCH_PATHS" | sed '/^[[:space:]]*$/d')
+          if ((${#compose_files[@]} == 0)); then
+            printf '%s\n' 'No Compose files found; skipping DCLint.'
+            exit 0
+          fi
+          dclint --disable-rule "no-unbound-port-interfaces" --disable-rule "require-quotes-in-ports" --disable-rule "require-project-name-field" "${compose_files[@]}"

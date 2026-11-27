@@ -2,6 +2,11 @@ name: Continuous Integration - Static Analysis (Docker)
 
 on:
   workflow_call:
+    inputs:
+      paths:
+        description: "Newline-separated directories to search recursively for Docker and Compose files."
+        type: string
+        default: "."
 
 permissions:
   contents: read
@@ -12,6 +17,51 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check Dockerfiles
+        shell: bash
+        env:
+          SEARCH_PATHS: ${{ inputs.paths }}
+        run: |
+          set -euo pipefail
+          mapfile -t paths < <(printf '%s\n' "$SEARCH_PATHS" | sed '/^[[:space:]]*$/d')
+          for path in "${paths[@]}"; do
+            if [[ ! -d "$path" ]]; then
+              printf 'Search directory does not exist: %s\n' "$path" >&2
+              exit 1
+            fi
+          done
+
+          mapfile -d '' dockerfiles < <(find "${paths[@]}" -type f -name 'Dockerfile*' -print0 | sort -zu)
+          for dockerfile in "${dockerfiles[@]}"; do
+            docker build --check -f "$dockerfile" "$(dirname "$dockerfile")"
+          done
+
+      - name: Check Docker Compose files
+        shell: bash
+        env:
+          SEARCH_PATHS: ${{ inputs.paths }}
+        run: |
+          set -euo pipefail
+          mapfile -t paths < <(printf '%s\n' "$SEARCH_PATHS" | sed '/^[[:space:]]*$/d')
+          for path in "${paths[@]}"; do
+            if [[ ! -d "$path" ]]; then
+              printf 'Search directory does not exist: %s\n' "$path" >&2
+              exit 1
+            fi
+          done
+
+          mapfile -d '' compose_files < <(find "${paths[@]}" -type f \( -name 'compose.yaml' -o -name 'compose.yml' -o -name 'docker-compose.yaml' -o -name 'docker-compose.yml' \) -print0 | sort -zu)
+          compose_dirs=()
+          for compose_file in "${compose_files[@]}"; do
+            compose_dirs+=("$(dirname "$compose_file")")
+          done
+          if ((${#compose_dirs[@]} > 0)); then
+            mapfile -t compose_dirs < <(printf '%s\n' "${compose_dirs[@]}" | sort -u)
+            for compose_dir in "${compose_dirs[@]}"; do
+              (cd "$compose_dir" && docker compose config -q)
+            done
+          fi
 
       - name: Install Brioche
         uses: brioche-dev/setup-brioche@9b82d4ee697500f7d81f6397a943935ffa3d887b # v1.5.0

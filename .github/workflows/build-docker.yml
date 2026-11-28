@@ -91,6 +91,6 @@ jobs:
             if python3 -c 'import json, sys; config = json.load(sys.stdin); sys.exit(0 if any(service.get("build") for service in config.get("services", {}).values()) else 1)' <<< "$compose_config"; then
               docker compose --project-directory "$project_dir" -f "$compose_file" build
             else
-              printf 'No Compose build services in %s; skipping.\n' "$compose_file"
+              printf 'No services define build in %s; skipping.\n' "$compose_file"
             fi
           done

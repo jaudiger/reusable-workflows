@@ -4,17 +4,13 @@ on:
   workflow_call:
     inputs:
       dockerfiles:
-        description: "Newline-separated Dockerfile paths, built in listed order."
+        description: "JSON array of ordered Dockerfile specs with path, optional name, and optional context."
         type: string
-        default: ""
-      dockerfile-images:
-        description: "Optional newline-separated image tags aligned with dockerfiles."
-        type: string
-        default: ""
+        default: "[]"
       compose-files:
-        description: "Newline-separated Compose file paths, built in listed order."
+        description: "JSON array of Compose specs with path and optional context."
         type: string
-        default: ""
+        default: "[]"
 
 permissions:
   contents: read
@@ -26,40 +22,49 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Install Brioche
+        if: inputs.dockerfiles != '[]' && inputs.dockerfiles != ''
+        uses: brioche-dev/setup-brioche@9b82d4ee697500f7d81f6397a943935ffa3d887b # v1.5.0
+
+      - name: Install jq
+        if: inputs.dockerfiles != '[]' && inputs.dockerfiles != ''
+        run: brioche install -r jq
+
       - name: Build Dockerfiles
         shell: bash
         env:
           SEARCH_PATHS: ${{ inputs.dockerfiles }}
-          DOCKERFILE_IMAGES: ${{ inputs.dockerfile-images }}
         run: |
           set -euo pipefail
-          mapfile -t dockerfiles < <(printf '%s\n' "$SEARCH_PATHS" | sed '/^[[:space:]]*$/d')
-          mapfile -t images < <(printf '%s\n' "$DOCKERFILE_IMAGES" | sed '/^[[:space:]]*$/d')
-          if ((${#dockerfiles[@]} == 0)); then
+          dockerfiles_json="$SEARCH_PATHS"
+          compact_json=${dockerfiles_json//[[:space:]]/}
+          if [[ -z "$compact_json" || "$compact_json" == "[]" ]]; then
             printf '%s\n' 'No Dockerfiles found; skipping Dockerfile builds.'
-            if ((${#images[@]} > 0)); then
-              printf '%s\n' 'dockerfile-images were provided without Dockerfiles.' >&2
-              exit 1
-            fi
             exit 0
           fi
-          if ((${#images[@]} > 0 && ${#images[@]} != ${#dockerfiles[@]})); then
-            printf '%s\n' 'dockerfile-images must contain one tag per Dockerfile.' >&2
-            exit 1
-          fi
-
-          for index in "${!dockerfiles[@]}"; do
-            dockerfile="${dockerfiles[$index]}"
-            if [[ ! -f "$dockerfile" ]]; then
-              printf 'Dockerfile does not exist: %s\n' "$dockerfile" >&2
+          jq -e 'type == "array" and all(.[]; type == "object" and (.path | type == "string" and length > 0) and ((keys - ["path", "name", "context"]) | length == 0) and (.name == null or (.name | type == "string" and length > 0)) and (.context == null or (.context | type == "string" and length > 0)))' <<< "$dockerfiles_json" >/dev/null
+          mapfile -t specs < <(jq -c '.[]' <<< "$dockerfiles_json")
+          for spec in "${specs[@]}"; do
+            path=$(jq -r '.path' <<< "$spec")
+            name=$(jq -r '.name // empty' <<< "$spec")
+            context=$(jq -r '.context // empty' <<< "$spec")
+            if [[ -z "$context" ]]; then
+              context=$(dirname "$path")
+            fi
+            if [[ ! -f "$path" ]]; then
+              printf 'Dockerfile does not exist: %s\n' "$path" >&2
               exit 1
             fi
-            context="$(dirname "$dockerfile")"
-            if ((${#images[@]} > 0)); then
-              docker build -f "$dockerfile" -t "${images[$index]}" "$context"
-            else
-              docker build -f "$dockerfile" "$context"
+            if [[ ! -d "$context" ]]; then
+              printf 'Dockerfile context does not exist: %s\n' "$context" >&2
+              exit 1
             fi
+            build=(docker build -f "$path")
+            if [[ -n "$name" ]]; then
+              build+=(-t "$name")
+            fi
+            build+=("$context")
+            "${build[@]}"
           done
 
   docker-compose-build:
@@ -69,28 +74,41 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Install Brioche
+        if: inputs.compose-files != '[]' && inputs.compose-files != ''
+        uses: brioche-dev/setup-brioche@9b82d4ee697500f7d81f6397a943935ffa3d887b # v1.5.0
+
+      - name: Install jq
+        if: inputs.compose-files != '[]' && inputs.compose-files != ''
+        run: brioche install -r jq
+
       - name: Build Docker Compose services
         shell: bash
         env:
           SEARCH_PATHS: ${{ inputs.compose-files }}
         run: |
           set -euo pipefail
-          mapfile -t compose_files < <(printf '%s\n' "$SEARCH_PATHS" | sed '/^[[:space:]]*$/d')
-          if ((${#compose_files[@]} == 0)); then
+          compose_json="$SEARCH_PATHS"
+          compact_json=${compose_json//[[:space:]]/}
+          if [[ -z "$compact_json" || "$compact_json" == "[]" ]]; then
             printf '%s\n' 'No Compose files found; skipping Compose builds.'
             exit 0
           fi
-
-          for compose_file in "${compose_files[@]}"; do
-            if [[ ! -f "$compose_file" ]]; then
-              printf 'Compose file does not exist: %s\n' "$compose_file" >&2
+          jq -e 'type == "array" and all(.[]; type == "object" and (.path | type == "string" and length > 0) and ((keys - ["path", "context"]) | length == 0) and (.context == null or (.context | type == "string" and length > 0)))' <<< "$compose_json" >/dev/null
+          mapfile -t specs < <(jq -c '.[]' <<< "$compose_json")
+          for spec in "${specs[@]}"; do
+            path=$(jq -r '.path' <<< "$spec")
+            context=$(jq -r '.context // empty' <<< "$spec")
+            if [[ -z "$context" ]]; then
+              context=$(dirname "$path")
+            fi
+            if [[ ! -f "$path" ]]; then
+              printf 'Compose file does not exist: %s\n' "$path" >&2
               exit 1
             fi
-            project_dir="$(dirname "$compose_file")"
-            compose_config="$(docker compose --project-directory "$project_dir" -f "$compose_file" config --format json)"
-            if python3 -c 'import json, sys; config = json.load(sys.stdin); sys.exit(0 if any(service.get("build") for service in config.get("services", {}).values()) else 1)' <<< "$compose_config"; then
-              docker compose --project-directory "$project_dir" -f "$compose_file" build
-            else
-              printf 'No services define build in %s; skipping.\n' "$compose_file"
+            if [[ ! -d "$context" ]]; then
+              printf 'Compose context does not exist: %s\n' "$context" >&2
+              exit 1
             fi
+            docker compose --project-directory "$context" -f "$path" build
           done

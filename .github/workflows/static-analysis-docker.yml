@@ -4,13 +4,13 @@ on:
   workflow_call:
     inputs:
       dockerfiles:
-        description: "Newline-separated Dockerfile paths."
+        description: "JSON array of ordered Dockerfile specs with path, optional name, and optional context."
         type: string
-        default: ""
+        default: "[]"
       compose-files:
-        description: "Newline-separated Compose file paths."
+        description: "JSON array of Compose specs with path and optional context."
         type: string
-        default: ""
+        default: "[]"
 
 permissions:
   contents: read
@@ -22,23 +22,50 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Check Dockerfiles
+      - name: Install Brioche
+        if: inputs.dockerfiles != '[]' && inputs.dockerfiles != ''
+        uses: brioche-dev/setup-brioche@9b82d4ee697500f7d81f6397a943935ffa3d887b # v1.5.0
+
+      - name: Install jq
+        if: inputs.dockerfiles != '[]' && inputs.dockerfiles != ''
+        run: brioche install -r jq
+
+      - name: Check and build Dockerfiles
         shell: bash
         env:
           SEARCH_PATHS: ${{ inputs.dockerfiles }}
         run: |
           set -euo pipefail
-          mapfile -t dockerfiles < <(printf '%s\n' "$SEARCH_PATHS" | sed '/^[[:space:]]*$/d')
-          if ((${#dockerfiles[@]} == 0)); then
-            printf '%s\n' 'No Dockerfiles found; skipping Dockerfile checks.'
+          dockerfiles_json="$SEARCH_PATHS"
+          compact_json=${dockerfiles_json//[[:space:]]/}
+          if [[ -z "$compact_json" || "$compact_json" == "[]" ]]; then
+            printf '%s\n' 'No Dockerfiles found; skipping Dockerfile checks and builds.'
             exit 0
           fi
-          for dockerfile in "${dockerfiles[@]}"; do
-            if [[ ! -f "$dockerfile" ]]; then
-              printf 'Dockerfile does not exist: %s\n' "$dockerfile" >&2
+          jq -e 'type == "array" and all(.[]; type == "object" and (.path | type == "string" and length > 0) and ((keys - ["path", "name", "context"]) | length == 0) and (.name == null or (.name | type == "string" and length > 0)) and (.context == null or (.context | type == "string" and length > 0)))' <<< "$dockerfiles_json" >/dev/null
+          mapfile -t specs < <(jq -c '.[]' <<< "$dockerfiles_json")
+          for spec in "${specs[@]}"; do
+            path=$(jq -r '.path' <<< "$spec")
+            name=$(jq -r '.name // empty' <<< "$spec")
+            context=$(jq -r '.context // empty' <<< "$spec")
+            if [[ -z "$context" ]]; then
+              context=$(dirname "$path")
+            fi
+            if [[ ! -f "$path" ]]; then
+              printf 'Dockerfile does not exist: %s\n' "$path" >&2
               exit 1
             fi
-            docker build --check -f "$dockerfile" "$(dirname "$dockerfile")"
+            if [[ ! -d "$context" ]]; then
+              printf 'Dockerfile context does not exist: %s\n' "$context" >&2
+              exit 1
+            fi
+            docker build --check -f "$path" "$context"
+            build=(docker build -f "$path")
+            if [[ -n "$name" ]]; then
+              build+=(-t "$name")
+            fi
+            build+=("$context")
+            "${build[@]}"
           done
 
   docker-compose-lint:
@@ -48,39 +75,58 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Brioche
+        if: inputs.compose-files != '[]' && inputs.compose-files != ''
         uses: brioche-dev/setup-brioche@9b82d4ee697500f7d81f6397a943935ffa3d887b # v1.5.0
 
-      - name: Install dclint
-        run: brioche install -r dclint
+      - name: Install jq
+        if: inputs.compose-files != '[]' && inputs.compose-files != ''
+        run: brioche install -r jq
 
       - name: Check Docker Compose files
+        id: compose_files
         shell: bash
         env:
           SEARCH_PATHS: ${{ inputs.compose-files }}
         run: |
           set -euo pipefail
-          mapfile -t compose_files < <(printf '%s\n' "$SEARCH_PATHS" | sed '/^[[:space:]]*$/d')
-          if ((${#compose_files[@]} == 0)); then
+          compose_json="$SEARCH_PATHS"
+          compact_json=${compose_json//[[:space:]]/}
+          if [[ -z "$compact_json" || "$compact_json" == "[]" ]]; then
             printf '%s\n' 'No Compose files found; skipping Compose checks.'
+            printf '%s\n' 'has-files=false' >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          for compose_file in "${compose_files[@]}"; do
-            if [[ ! -f "$compose_file" ]]; then
-              printf 'Compose file does not exist: %s\n' "$compose_file" >&2
+          jq -e 'type == "array" and all(.[]; type == "object" and (.path | type == "string" and length > 0) and ((keys - ["path", "context"]) | length == 0) and (.context == null or (.context | type == "string" and length > 0)))' <<< "$compose_json" >/dev/null
+          mapfile -t specs < <(jq -c '.[]' <<< "$compose_json")
+          compose_files=()
+          for spec in "${specs[@]}"; do
+            path=$(jq -r '.path' <<< "$spec")
+            context=$(jq -r '.context // empty' <<< "$spec")
+            if [[ -z "$context" ]]; then
+              context=$(dirname "$path")
+            fi
+            if [[ ! -f "$path" ]]; then
+              printf 'Compose file does not exist: %s\n' "$path" >&2
               exit 1
             fi
-            docker compose --project-directory "$(dirname "$compose_file")" -f "$compose_file" config -q
+            if [[ ! -d "$context" ]]; then
+              printf 'Compose context does not exist: %s\n' "$context" >&2
+              exit 1
+            fi
+            docker compose --project-directory "$context" -f "$path" config -q
+            compose_files+=("$path")
           done
+          printf '%s\n' "${compose_files[@]}" > "$RUNNER_TEMP/compose-files"
+          printf '%s\n' 'has-files=true' >> "$GITHUB_OUTPUT"
+
+      - name: Install dclint
+        if: steps.compose_files.outputs.has-files == 'true'
+        run: brioche install -r dclint
 
       - name: Check Docker Compose linting
+        if: steps.compose_files.outputs.has-files == 'true'
         shell: bash
-        env:
-          SEARCH_PATHS: ${{ inputs.compose-files }}
         run: |
           set -euo pipefail
-          mapfile -t compose_files < <(printf '%s\n' "$SEARCH_PATHS" | sed '/^[[:space:]]*$/d')
-          if ((${#compose_files[@]} == 0)); then
-            printf '%s\n' 'No Compose files found; skipping DCLint.'
-            exit 0
-          fi
+          mapfile -t compose_files < "$RUNNER_TEMP/compose-files"
           dclint "${compose_files[@]}" --disable-rule no-unbound-port-interfaces require-quotes-in-ports require-project-name-field
